@@ -1,6 +1,30 @@
-// DownloadPipeline.xm — modern stream fetcher for YouTube 21.14.4+ (iOS 16–26).
-// Design doc: Docs/DownloadPipeline.md
-// Phase 1 scaffold: innertube player request + format selection.
+// DownloadPipeline.xm - gets uYou's downloads working on modern YouTube.
+//
+// Two sources, tried in order for each DownloadItem uYou creates:
+//  1. innertube: a plain stream URL swapped into uYou's own download task
+//     (works only while YouTube still returns URLs for our client context).
+//  2. SABR (UYTSABR.xm): YouTube 21.29+ returns no URL at all, so the tracks
+//     are pulled over YouTube's own streaming protocol, placed exactly where
+//     uYou's temp files go, and uYou's NATIVE completion takes over from
+//     there (merge via its built-in FFmpeg, DB row, thumbnail, cleanup).
+//
+// Everything about uYou's internals below was read from uYou.dylib 3.0.4
+// (otool + disassembly), not guessed:
+//   uYouItem.filePath   = Documents/uYou/Downloaded/<downloadIdentifier>.(type==0 ? m4a : mp4)
+//   uYouItem.path       = <downloadIdentifier>.(m4a|mp4)   (DB `path` column)
+//   uYouItem.tmpVideoPath / tmpAudioPath = .../uYou/<id>_Video.<videoFormat> / _Audio.<audioFormat>
+//   uYouItem.isMP4      = [videoFormat isEqualToString:@"mp4"]
+//   uYouItem.isDownloadFinished = tmpAudioPath exists && (type==0 || tmpVideoPath exists)
+//   downloadIdentifier  = <videoID>_<UUID>; legs are "<id>_Audio" and "<id>_Video" (none if type==0)
+//   leg completion (createDownloadTask's block): status=2, then if isDownloadFinished
+//     type!=0 -> [DownloadsManager mergeAudioWithVideoForDownloadItem:]   (ffmpeg -c copy -> tmpMP4Path)
+//     type==0 -> [DownloadsManager addMetadataToAudioForDownloadItem:]
+//     then executeCallback:: moves tmpMP4Path -> filePath, inserts the DB row,
+//     writes the thumbnail, calls deleteUYouItem: (removes the Downloading row
+//     and the legs' temp files) and posts com.miro.uyou_reloadDownloadedVC.
+//   DownloadedVC playVideo: -> [PlayerManager playVideoAtPath:Documents/uYou/Downloaded/<DB path>]
+//     which silently does nothing when that file doesn't exist.
+//   DownloadedVC play:      -> [PlayerManager playSongAtPath:] (uYou's audio player, by design)
 
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
@@ -10,12 +34,17 @@
 #import "YTSigDecipher.h"
 #import "UYTSABR.h"
 #import "UYTDownloadsDB.h"
+#import "UYTMediaKit.h"
 #import "UYTLog.h"
 
 @interface DownloadsManager : NSObject
 + (instancetype)sharedInstance;
 - (NSMutableArray *)downloadItemsArray;
 - (void)setDownloadingItems;
+- (void)mergeAudioWithVideoForDownloadItem:(id)item;
+- (void)addMetadataToAudioForDownloadItem:(id)item;
+- (void)deleteUYouItem:(id)item;
+- (void)showHUDMessageWithText:(id)text;
 @end
 
 @interface AFHTTPSessionManager : NSObject
@@ -30,70 +59,65 @@
 @property (nonatomic, strong) NSString *filePath;
 - (void)setRemoteURL:(NSURL *)url;
 - (void)createDownloadTask;
+- (void)resumeDownloadTask;
 @end
 
 @interface DownloadingCell : UITableViewCell
 - (void)updateProgressForInfoButton:(id)button downloadItem:(id)downloadItem;
 @end
 
+@interface PlayerManager : NSObject
+- (void)playVideoAtPath:(NSString *)path forVC:(id)vc;
+@end
+
+#pragma mark - Small KVC helpers (uYou's classes are private; every access is guarded)
+
+static id UYTGet(id obj, NSString *key) {
+    if (!obj) return nil;
+    @try { return [obj valueForKey:key]; } @catch (NSException *e) { return nil; }
+}
+static void UYTSet(id obj, NSString *key, id value) {
+    if (!obj) return;
+    @try { [obj setValue:value forKey:key]; } @catch (NSException *e) {
+        UYTLog(@"[UYTPipeline] KVC set %@ failed on %@: %@", key, [obj class], e.reason);
+    }
+}
+
 // Marks DownloadItems whose download SABR is driving (no NSURLSession task).
 static char kUYTSABRDrivenKey;
 
-// uYou's own completion path removes a finished download from
-// DownloadsManager.downloadItemsArray (what the Downloading tab lists) and
-// refreshes that tab; SABR downloads bypass that path, so the finished row
-// stayed there (confirmed on-device). Do it ourselves. Method and
-// notification names confirmed via otool/strings on uYou.dylib.
-static void UYTRemoveFromDownloading(id uyouItem, NSString *vid) {
-    @try {
-        DownloadsManager *mgr = [%c(DownloadsManager) sharedInstance];
-        NSMutableArray *items = [mgr downloadItemsArray];
-        NSIndexSet *hits = [items indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL *stop) {
-            if (obj == uyouItem) return YES;
-            id owner = nil;
-            @try { owner = [obj valueForKey:@"uYouItem"]; } @catch (NSException *e) {}
-            return owner == uyouItem;
-        }];
-        NSUInteger before = items.count;
-        if (hits.count) {
-            [items removeObjectsAtIndexes:hits];
-            [mgr setDownloadingItems];
-        }
-        UYTLog(@"[UYTPipeline] removed %lu finished item(s) for %@ from Downloading (%lu -> %lu)",
-              (unsigned long)hits.count, vid, (unsigned long)before, (unsigned long)items.count);
-    } @catch (NSException *e) {
-        UYTLog(@"[UYTPipeline] could not remove %@ from Downloading: %@", vid, e);
-    }
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"reloadDownloadingVCNotification" object:nil];
+static void UYTPostProgress(id leg) {
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"downloadProgressChangedNotification" object:leg];
 }
 
-// uYou's player loads a downloaded item's artwork from uYouItem.thumbnailPath
-// (its own downloads save it next to the media). SABR downloads never wrote
-// one, and playing them crashed in -[MPMediaItemArtwork initWithImage:] with
-// a nil image (confirmed via on-device .ips crash report). Write it here.
+// Shows the reason on the Downloading row the same way uYou shows its own
+// errors (status 6 + error), instead of an opaque -1002.
+static void UYTFailLeg(id leg, NSString *reason) {
+    UYTLog(@"[UYTPipeline] FAIL %@: %@", UYTGet(leg, @"downloadIdentifier"), reason);
+    NSError *err = [NSError errorWithDomain:@"uYouEnhanced" code:1 userInfo:@{NSLocalizedDescriptionKey: reason ?: @"Download failed"}];
+    UYTSet(leg, @"error", err);
+    UYTSet(leg, @"status", @6);
+    UYTPostProgress(leg);
+}
+
+// Fallback thumbnail writer: uYou writes uYouItem.image to thumbnailPath,
+// but image is nil when its own SDWebImage fetch failed, and the player then
+// crashed in -[MPMediaItemArtwork initWithImage:] (on-device .ips).
 static void UYTSaveThumbnail(id uyouItem, NSString *vid) {
-    NSString *thumbPath = nil;
-    UIImage *image = nil;
-    @try {
-        thumbPath = [uyouItem valueForKey:@"thumbnailPath"];
-        image = [uyouItem valueForKey:@"image"];
-    } @catch (NSException *e) {}
-    if (!thumbPath.length) { UYTLog(@"[UYTPipeline] no thumbnailPath for %@", vid); return; }
-    if ([[NSFileManager defaultManager] fileExistsAtPath:thumbPath]) return;
-    BOOL jpeg = [@[@"jpg", @"jpeg"] containsObject:thumbPath.pathExtension.lowercaseString];
+    NSString *thumbPath = UYTGet(uyouItem, @"thumbnailPath");
+    if (!thumbPath.length || [[NSFileManager defaultManager] fileExistsAtPath:thumbPath]) return;
     void (^write)(UIImage *) = ^(UIImage *img) {
-        NSData *data = jpeg ? UIImageJPEGRepresentation(img, 0.9) : UIImagePNGRepresentation(img);
         [[NSFileManager defaultManager] createDirectoryAtPath:thumbPath.stringByDeletingLastPathComponent
                                   withIntermediateDirectories:YES attributes:nil error:nil];
-        BOOL ok = [data writeToFile:thumbPath atomically:YES];
-        UYTLog(@"[UYTPipeline] thumbnail for %@ written=%d at %@", vid, ok, thumbPath);
+        BOOL ok = [UIImagePNGRepresentation(img) writeToFile:thumbPath atomically:YES];
+        UYTLog(@"[UYTPipeline] thumbnail for %@ written=%d", vid, ok);
     };
+    UIImage *image = UYTGet(uyouItem, @"image");
     if ([image isKindOfClass:[UIImage class]]) { write(image); return; }
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", vid]];
     [[[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         UIImage *img = data ? [UIImage imageWithData:data] : nil;
-        if (img) write(img);
-        else UYTLog(@"[UYTPipeline] thumbnail fetch failed for %@: %@", vid, err);
+        if (img) write(img); else UYTLog(@"[UYTPipeline] thumbnail fetch failed for %@: %@", vid, err);
     }] resume];
 }
 
@@ -245,270 +269,359 @@ static NSString * const UYTClientVersion = @"19.45.1";
 
 @end
 
-// --- Wiring: fix uYou's stream URLs at the DownloadItem level ---------------
+// --- innertube URLs, per leg ------------------------------------------------
 
-// Store resolved URLs keyed by videoID so the DownloadItem hook can swap them.
+// "<vid>" -> muxed URL, "<vid>|audio" -> audio-only URL. uYou makes an audio
+// and a video DownloadItem per download; before, both got the muxed URL, so
+// the audio leg's file was really the whole video.
 static NSMutableDictionary<NSString *, NSString *> *UYTResolvedURLs;
 
-static void UYTStoreResolvedURL(NSString *vid, NSString *url) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        UYTResolvedURLs = [NSMutableDictionary dictionary];
+static void UYTStoreResolvedURL(NSString *key, NSString *url) {
+    if (!key.length || !url.length) return;
+    @synchronized ([UYTStreamFormat class]) {
+        if (!UYTResolvedURLs) UYTResolvedURLs = [NSMutableDictionary dictionary];
+        UYTResolvedURLs[key] = url;
+    }
+}
+
+static NSString *UYTGetResolvedURL(NSString *key) {
+    @synchronized ([UYTStreamFormat class]) { return UYTResolvedURLs[key]; }
+}
+
+#pragma mark - Finalization monitor and fallback
+
+// Last resort when uYou's own merge/finalize didn't finish: produce the file
+// with our FFmpeg helpers and write the same DB row uYou would.
+static void UYTManualFinalize(id uyouItem, NSString *why) {
+    NSString *vid = UYTGet(uyouItem, @"videoID");
+    NSString *filePath = UYTGet(uyouItem, @"filePath");
+    int type = [UYTGet(uyouItem, @"type") intValue];
+    UYTLog(@"[UYTPipeline] manual finalize %@ (%@)", UYTGet(uyouItem, @"downloadIdentifier"), why);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *tmpMP4 = UYTGet(uyouItem, @"tmpMP4Path");
+        NSString *tmpVideo = UYTGet(uyouItem, @"tmpVideoPath");
+        NSString *tmpAudio = UYTGet(uyouItem, @"tmpAudioPath");
+        [fm createDirectoryAtPath:filePath.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        BOOL ok = [fm fileExistsAtPath:filePath];
+        if (!ok && type != 0 && [fm fileExistsAtPath:tmpMP4]) ok = [fm moveItemAtPath:tmpMP4 toPath:filePath error:nil];
+        if (!ok && type != 0 && [fm fileExistsAtPath:tmpVideo] && [fm fileExistsAtPath:tmpAudio])
+            ok = UYTFFMergeToMP4(tmpVideo, tmpAudio, filePath);
+        if (!ok && type == 0 && [fm fileExistsAtPath:tmpAudio])
+            ok = UYTFFAudioToM4A(tmpAudio, filePath) || [fm copyItemAtPath:tmpAudio toPath:filePath error:nil];
+        if (!ok) { UYTLog(@"[UYTPipeline] manual finalize could not produce %@", filePath); return; }
+
+        unsigned long long size = [[fm attributesOfItemAtPath:filePath error:nil] fileSize];
+        NSTimeInterval duration = CMTimeGetSeconds([AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:filePath] options:nil].duration);
+        if (isnan(duration) || isinf(duration)) duration = 0;
+        UYTDownloadsDBInsertCompleted(UYTGet(uyouItem, @"downloadIdentifier") ?: vid, vid ?: @"",
+                                      UYTGet(uyouItem, @"title"), UYTGet(uyouItem, @"channel"), UYTGet(uyouItem, @"channelURL"),
+                                      UYTGet(uyouItem, @"qualityLabel"), UYTGet(uyouItem, @"typeAndQuality"),
+                                      size, duration, [NSString stringWithFormat:@"%d", type],
+                                      UYTGet(uyouItem, @"path") ?: filePath.lastPathComponent);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UYTSaveThumbnail(uyouItem, vid);
+            UYTSet(uyouItem, @"isFinished", @YES);
+            @try { [[%c(DownloadsManager) sharedInstance] deleteUYouItem:uyouItem]; } @catch (NSException *e) {}
+            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+            [nc postNotificationName:@"com.miro.uyou_reloadDownloadedVC" object:nil];
+            [nc postNotificationName:@"reloadDownloadingVCNotification" object:nil];
+        });
     });
-    if (vid.length && url.length) UYTResolvedURLs[vid] = url;
 }
 
-static NSString *UYTGetResolvedURL(NSString *vid) {
-    return UYTResolvedURLs[vid] ?: nil;
+extern "C" void UYTManualFinalizeItem(id uyouItem, NSString *why) {
+    if (uyouItem) UYTManualFinalize(uyouItem, why);
 }
 
-// --- DB integration (reserved for future use) --------------------------------
-// With the URL-swap approach, uYou's native flow handles DB insertion when
-// given valid stream URLs. This section is kept for reference but the
-// standalone insert function was removed to fix -Wunused-function.
-// Schema for future re-use:
-//   CREATE TABLE IF NOT EXISTS downloads (id TEXT PRIMARY KEY, videoID TEXT,
-//   title TEXT, channel TEXT, channelURL TEXT, qualityLabel TEXT,
-//   typeAndQuality TEXT, size TEXT, duration TEXT, type TEXT, path TEXT,
-//   lyrics TEXT, timestamp DATETIME)
-//   DB path: Documents/uyoudb.sqlite (or AppGroup/uyoudb.sqlite)
+// Watches one uYouItem after its merge/metadata step was handed to uYou.
+// Logs the outcome (so a "plays nothing" report has evidence) and falls back
+// to UYTManualFinalize if uYou reports an error or stops making progress.
+extern "C" void UYTMonitorFinalize(id uyouItem) {
+    if (!uyouItem) return;
+    static char kMonitored;
+    if (objc_getAssociatedObject(uyouItem, &kMonitored)) return;
+    objc_setAssociatedObject(uyouItem, &kMonitored, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSDate *start = [NSDate date];
+    __block NSDate *lastChange = [NSDate date];
+    __block NSString *lastState = nil;
+    // The tick block is parked on the item to keep it alive between ticks;
+    // stop() swaps it out again so item <-> block don't keep each other alive.
+    void (^stop)(void) = ^{ objc_setAssociatedObject(uyouItem, &kMonitored, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC); };
+    __block void (^tick)(void);
+    __block __weak void (^weakTick)(void);
+    weakTick = tick = ^{
+        NSString *filePath = UYTGet(uyouItem, @"filePath");
+        NSString *info = UYTGet(uyouItem, @"conversionInfoText") ?: @"";
+        BOOL finished = [UYTGet(uyouItem, @"isFinished") boolValue];
+        BOOL exists = filePath.length && [[NSFileManager defaultManager] fileExistsAtPath:filePath];
+        NSString *state = [NSString stringWithFormat:@"%@|%@|%d|%d", info, UYTGet(uyouItem, @"conversionPercentage"), finished, exists];
+        if (![state isEqualToString:lastState]) { lastState = state; lastChange = [NSDate date]; }
+        void (^again)(void) = weakTick;
+
+        // downloadedLocation (read by uYou after merging, from the binary):
+        // 0 = keep in uYou, 2 = uYou + Photos, anything else = Photos only,
+        // where uYou deletes its copy after exporting - not a failure.
+        BOOL photosOnly = ([[NSUserDefaults standardUserDefaults] integerForKey:@"downloadedLocation"] & ~2) != 0;
+        if (finished && (exists || photosOnly)) {
+            NSString *vid = UYTGet(uyouItem, @"videoID");
+            UYTLog(@"[UYTPipeline] finalized %@ in %.0fs: %@ size=%@ playable=%d", UYTGet(uyouItem, @"downloadIdentifier"),
+                   -[start timeIntervalSinceNow], filePath.lastPathComponent,
+                   [[NSFileManager defaultManager] attributesOfItemAtPath:filePath error:nil][NSFileSize],
+                   UYTAssetIsPlayable(filePath, [UYTGet(uyouItem, @"type") intValue] != 0));
+            UYTSaveThumbnail(uyouItem, vid);
+            stop();
+            return;
+        }
+        if ([info hasPrefix:@"Error"]) { stop(); UYTManualFinalize(uyouItem, info); return; }
+        if (-[lastChange timeIntervalSinceNow] > 120 || -[start timeIntervalSinceNow] > 1800) {
+            stop();
+            UYTManualFinalize(uyouItem, [NSString stringWithFormat:@"no progress for %.0fs (state %@)", -[lastChange timeIntervalSinceNow], state]);
+            return;
+        }
+        if (again) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), again);
+    };
+    objc_setAssociatedObject(uyouItem, &kMonitored, tick, OBJC_ASSOCIATION_COPY_NONATOMIC); // keeps the block alive
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), tick);
+}
+
+#pragma mark - SABR jobs (one per uYouItem)
+
+@interface UYTSABRJob : NSObject
+@property (nonatomic, strong) id uyouItem;
+@property (nonatomic, strong) id audioLeg;
+@property (nonatomic, strong) id videoLeg;
+@property (nonatomic, copy) NSString *videoID;
+@property (nonatomic, assign) BOOL audioOnly;
+@property (nonatomic, assign) BOOL started;
+@property (nonatomic, strong) NSDate *startDate;
+@end
+@implementation UYTSABRJob @end
+
+// Strong refs until the job ends: before, the completion only held the
+// DownloadItem weakly and silently dropped finished downloads whenever uYou
+// released it ("deallocated before SABR finished").
+static NSMutableDictionary<NSString *, UYTSABRJob *> *gSABRJobs; // main thread only
+
+static NSArray *UYTJobLegs(UYTSABRJob *job) {
+    NSMutableArray *legs = [NSMutableArray array];
+    if (job.audioLeg) [legs addObject:job.audioLeg];
+    if (job.videoLeg) [legs addObject:job.videoLeg];
+    return legs;
+}
+
+static void UYTJobProgress(UYTSABRJob *job, double frac, unsigned long long bytes) {
+    static NSByteCountFormatter *fmt;
+    if (!fmt) { fmt = [NSByteCountFormatter new]; fmt.countStyle = NSByteCountFormatterCountStyleFile; }
+    // SABR has no upfront Content-Length: estimate the total from bytes/fraction.
+    NSTimeInterval elapsed = -[job.startDate timeIntervalSinceNow];
+    NSString *done = [fmt stringFromByteCount:(long long)bytes];
+    NSString *total = frac > 0.02 ? [fmt stringFromByteCount:(long long)(bytes / frac)] : nil;
+    double bps = elapsed > 0.5 ? bytes / elapsed : 0;
+    NSString *speed = bps > 0 ? [NSString stringWithFormat:@"%@/s", [fmt stringFromByteCount:(long long)bps]] : nil;
+    int remaining = (frac > 0.02 && elapsed > 0.5) ? (int)(elapsed / frac * (1.0 - frac)) : 0;
+    for (id leg in UYTJobLegs(job)) {
+        UYTSet(leg, @"progress", @((float)frac));
+        UYTSet(leg, @"downloadedSize", done);
+        if (total) UYTSet(leg, @"totalSize", total);
+        if (speed) UYTSet(leg, @"speed", speed);
+        UYTSet(leg, @"remainingTime", @(remaining));
+        UYTPostProgress(leg);
+    }
+}
+
+static BOOL UYTPlaceFile(NSString *src, NSString *dst) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:dst.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm removeItemAtPath:dst error:nil];
+    NSError *err = nil;
+    if ([fm moveItemAtPath:src toPath:dst error:&err]) return YES;
+    if ([fm copyItemAtPath:src toPath:dst error:&err]) { [fm removeItemAtPath:src error:nil]; return YES; }
+    UYTLog(@"[UYTPipeline] could not place %@ at %@: %@", src.lastPathComponent, dst, err);
+    return NO;
+}
+
+static void UYTJobFinish(UYTSABRJob *job, NSString *videoPath, NSString *audioPath, NSString *error) {
+    NSString *ident = UYTGet(job.uyouItem, @"downloadIdentifier");
+    void (^end)(void) = ^{ if (ident) [gSABRJobs removeObjectForKey:ident]; };
+    if (error) {
+        for (id leg in UYTJobLegs(job)) UYTFailLeg(leg, error);
+        end();
+        return;
+    }
+    id ui = job.uyouItem;
+    // Our tracks are always H.264 + AAC. Make uYou agree before it derives its
+    // temp names: isMP4 becomes YES (its MP4 merge, not the MKV + libx264
+    // re-encode path) and the temp files get honest .mp4/.m4a extensions -
+    // a fake .webm name holding MP4 data is what AVFoundation chokes on.
+    // Setting audioFormat (not tmpAudioPath, which has no setter: #1010) is
+    // how uYou itself picks the name.
+    UYTLog(@"[UYTPipeline] %@ formats before: video=%@ audio=%@ isMP4=%@", ident,
+           UYTGet(ui, @"videoFormat"), UYTGet(ui, @"audioFormat"), UYTGet(ui, @"isMP4"));
+    if (!job.audioOnly) UYTSet(ui, @"videoFormat", @"mp4");
+    UYTSet(ui, @"audioFormat", @"m4a");
+    NSString *tmpVideo = job.audioOnly ? nil : UYTGet(ui, @"tmpVideoPath");
+    NSString *tmpAudio = UYTGet(ui, @"tmpAudioPath");
+    UYTLog(@"[UYTPipeline] %@ temp targets: video=%@ audio=%@ final=%@", ident, tmpVideo, tmpAudio, UYTGet(ui, @"filePath"));
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ok = YES;
+        if (tmpVideo) {
+            // Fragmented MP4 straight from SABR; uYou's ffmpeg merge (-c copy)
+            // writes a regular MP4 from it.
+            ok = UYTProbeContainer(videoPath) == UYTContainerMP4 && UYTPlaceFile(videoPath, tmpVideo);
+        }
+        if (ok) {
+            // AAC in fragmented MP4: AVFoundation (audio-only metadata step)
+            // and ffmpeg (merge) both read it as is. No ffmpeg pass here on
+            // purpose - uYou's MobileFFmpeg (FFmpeg 4.2) can't run two jobs
+            // at once, and uYou starts its own merge right after this.
+            ok = UYTProbeContainer(audioPath) == UYTContainerMP4 && UYTPlaceFile(audioPath, tmpAudio);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ok) {
+                for (id leg in UYTJobLegs(job)) UYTFailLeg(leg, @"Could not save the downloaded tracks");
+                end();
+                return;
+            }
+            // Mirror createDownloadTask's completion block for each leg.
+            for (id leg in UYTJobLegs(job)) {
+                BOOL isAudioLeg = (leg == job.audioLeg);
+                UYTSet(leg, @"filePath", isAudioLeg ? tmpAudio : tmpVideo);
+                UYTSet(leg, @"progress", @1.0f);
+                UYTSet(leg, @"remainingTime", @0);
+                UYTSet(leg, @"status", @2);
+                UYTPostProgress(leg);
+            }
+            BOOL finished = NO;
+            @try { finished = [[ui valueForKey:@"isDownloadFinished"] boolValue]; } @catch (NSException *e) {}
+            UYTLog(@"[UYTPipeline] %@ tracks placed in %.0fs; isDownloadFinished=%d isMP4=%@ - handing to uYou",
+                   ident, -[job.startDate timeIntervalSinceNow], finished, UYTGet(ui, @"isMP4"));
+            DownloadsManager *mgr = [%c(DownloadsManager) sharedInstance];
+            if (finished) {
+                @try {
+                    if (job.audioOnly) [mgr addMetadataToAudioForDownloadItem:job.audioLeg];
+                    else [mgr mergeAudioWithVideoForDownloadItem:(job.videoLeg ?: job.audioLeg)];
+                } @catch (NSException *e) {
+                    UYTLog(@"[UYTPipeline] uYou finalize threw %@ - finishing manually", e);
+                    UYTManualFinalize(ui, e.reason);
+                }
+                UYTMonitorFinalize(ui);
+            } else {
+                UYTManualFinalize(ui, @"isDownloadFinished=NO after placing tracks");
+            }
+            for (id leg in UYTJobLegs(job))
+                [[NSNotificationCenter defaultCenter] postNotificationName:@"downloadDidCompleteNotification" object:leg];
+            end();
+        });
+    });
+}
+
+// Called for each leg uYou starts that has no working URL.
+static void UYTSABRAttachLeg(id leg) {
+    id ui = UYTGet(leg, @"uYouItem");
+    NSString *ident = UYTGet(ui, @"downloadIdentifier");
+    NSString *vid = UYTGet(ui, @"videoID") ?: UYTGet(leg, @"videoID");
+    if (!ui || !ident.length || !vid.length) { UYTFailLeg(leg, @"Download item is missing its uYou metadata"); return; }
+    objc_setAssociatedObject(leg, &kUYTSABRDrivenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    if (!gSABRJobs) gSABRJobs = [NSMutableDictionary dictionary];
+    UYTSABRJob *job = gSABRJobs[ident];
+    if (!job) {
+        job = [UYTSABRJob new];
+        job.uyouItem = ui;
+        job.videoID = vid;
+        job.audioOnly = ([UYTGet(ui, @"type") intValue] == 0);
+        gSABRJobs[ident] = job;
+    }
+    NSString *legID = [UYTGet(leg, @"downloadIdentifier") description] ?: @"";
+    if ([legID hasSuffix:@"_Video"]) job.videoLeg = leg; else job.audioLeg = leg;
+    UYTLog(@"[UYTPipeline] SABR leg %@ attached (audioOnly=%d, type=%@, final=%@)", legID, job.audioOnly,
+           UYTGet(ui, @"type"), UYTGet(ui, @"filePath"));
+    if (job.started) return;
+    job.started = YES;
+    job.startDate = [NSDate date];
+    UYTSABRDownloadTracks(vid, job.audioOnly, ^(double frac, unsigned long long bytes) {
+        UYTJobProgress(job, frac, bytes);
+    }, ^(NSString *videoPath, NSString *audioPath, NSString *error) {
+        UYTJobFinish(job, videoPath, audioPath, error);
+    });
+}
+
+#pragma mark - Hooks
 
 %hook DownloadsManager
 - (void)getLinksLocallyPlayerItem:(id)item videoID:(id)videoID sourceView:(id)sourceView isShorts:(BOOL)isShorts {
     NSString *vid = [NSString stringWithFormat:@"%@", videoID];
-
-    // Pre-fetch working stream URLs via innertube BEFORE %orig runs.
+    // Pre-fetch plain stream URLs via innertube before uYou builds its items.
+    // On YouTube 21.29+ this returns nothing and SABR takes over per leg.
     [UYTDownloadPipeline fetchFormatsForVideoID:vid completion:^(NSArray<UYTStreamFormat *> *formats, NSError *error) {
         if (error || formats.count == 0) {
-            UYTLog(@"[UYTPipeline] no formats for %@ (%@)", vid, error.localizedDescription);
-            // Modern YouTube (21.29.3+) returns no stream URL at all - plain
-            // or signatureCipher - for this client context; innertube alone
-            // can't get us anything. The actual SABR fallback trigger and
-            // completion handling lives in DownloadItem -setRemoteURL: below,
-            // where we have a reference to the specific DownloadItem to drive
-            // to completion - triggering it here was a dead end: %orig's own
-            // broken native flow fails with NSURLErrorUnsupportedURL (-1002)
-            // near-instantly (confirmed on-device: error shown before this
-            // method's own 1.5s %orig delay even elapses), long before SABR
-            // (confirmed ~48s for a real download) has anything to hand back,
-            // and nothing here has a way to signal a DownloadItem that
-            // doesn't exist yet.
+            UYTLog(@"[UYTPipeline] no innertube formats for %@ (%@) - SABR will be used", vid, error.localizedDescription);
             return;
         }
-        UYTStreamFormat *best = [UYTDownloadPipeline bestMuxedFormat:formats];
-        if (best.url.length) {
-            UYTStoreResolvedURL(vid, best.url);
-            UYTLog(@"[UYTPipeline] cached working URL for %@ (itag=%ld)", vid, (long)best.itag);
-        }
+        UYTStreamFormat *muxed = [UYTDownloadPipeline bestMuxedFormat:formats];
+        UYTStreamFormat *audio = [UYTDownloadPipeline bestAudioFormat:formats];
+        if (muxed.url.length) UYTStoreResolvedURL(vid, muxed.url);
+        if (audio.url.length) UYTStoreResolvedURL([vid stringByAppendingString:@"|audio"], audio.url);
+        UYTLog(@"[UYTPipeline] innertube URLs for %@: muxed itag=%ld audio itag=%ld", vid, (long)muxed.itag, (long)audio.itag);
     }];
-
-    // Give the async fetch a moment, then let %orig proceed — the DownloadItem
-    // hook below will swap any broken URL with our cached working one.
+    // Give the async fetch a moment before uYou creates its DownloadItems.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         %orig;
     });
 }
 %end
 
-// Intercept DownloadItem URL assignment — swap broken extraction URLs with
-// our working innertube-fetched ones so uYou's native download flow functions.
 %hook DownloadItem
 - (void)setRemoteURL:(NSURL *)url {
     NSString *vid = self.videoID ?: @"";
-    NSString *working = UYTGetResolvedURL(vid);
-    if (working.length) {
-        NSURL *fixed = [NSURL URLWithString:working];
-        if (fixed) {
-            UYTLog(@"[UYTPipeline] swapped broken URL -> working innertube URL for %@", vid);
-            %orig(fixed);
-            return;
-        }
+    NSString *legID = [UYTGet(self, @"downloadIdentifier") description] ?: @"";
+    BOOL isAudioLeg = [legID hasSuffix:@"_Audio"];
+
+    // 1. innertube URL for this leg (audio leg gets the audio stream).
+    NSString *working = isAudioLeg ? (UYTGetResolvedURL([vid stringByAppendingString:@"|audio"]) ?: UYTGetResolvedURL(vid))
+                                   : UYTGetResolvedURL(vid);
+    NSURL *fixed = working.length ? [NSURL URLWithString:working] : nil;
+    if (fixed) {
+        UYTLog(@"[UYTPipeline] %@ -> innertube URL", legID);
+        %orig(fixed);
+        return;
     }
 
-    // No working innertube URL for this video (modern YouTube returns none
-    // at all for our client context - see getLinksLocallyPlayerItem: above).
-    // Calling %orig(url) here hands uYou's native flow whatever broken URL
-    // it extracted itself, which fails almost instantly with
-    // NSURLErrorUnsupportedURL (-1002) - confirmed on-device, the error
-    // shows before SABR (which takes ~48s for a real download) could ever
-    // hand anything back. Skip %orig entirely in that case and drive THIS
-    // SAME DownloadItem to completion ourselves once SABR finishes, instead
-    // of relying on the merge-hook watchdog (uYouPatches.xm) that never gets
-    // armed because the flow never reaches the merge stage without a
-    // successful initial download.
-    if (UYTSABRHasValidCapture()) {
-        UYTLog(@"[UYTPipeline] no working URL for %@, driving via SABR instead of uYou's native flow", vid);
-        objc_setAssociatedObject(self, &kUYTSABRDrivenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        __weak DownloadItem *weakSelf = self;
-        // uyouItem was already created by uYou's own earlier flow (before we
-        // intercept here) with real metadata from the YouTube page - grab it
-        // via KVC since this file's own minimal DownloadItem interface
-        // doesn't declare a typed uYouItem property.
-        id uyouItem = nil;
-        @try { uyouItem = [self valueForKey:@"uYouItem"]; } @catch (NSException *e) {}
-        NSString *title = nil, *channel = nil, *channelURL = nil, *qualityLabel = nil, *typeAndQuality = nil;
-        NSString *targetPath = nil, *dbPathValue = nil, *rowID = nil, *typeValue = nil;
-        @try {
-            title = [uyouItem valueForKey:@"title"];
-            channel = [uyouItem valueForKey:@"channel"];
-            channelURL = [uyouItem valueForKey:@"channelURL"];
-            qualityLabel = [uyouItem valueForKey:@"qualityLabel"];
-            typeAndQuality = [uyouItem valueForKey:@"typeAndQuality"];
-            // Use uYou's own values for where the file lives and how the DB
-            // row is keyed/typed (confirmed via otool class-dump of uYouItem):
-            // filePath is where uYou's player/share look for the file, type is
-            // the int its tabs filter on (`type` LIKE '%lu'), and
-            // downloadIdentifier is unique per download.
-            targetPath = [uyouItem valueForKey:@"filePath"];
-            dbPathValue = [uyouItem valueForKey:@"path"];
-            rowID = [uyouItem valueForKey:@"downloadIdentifier"];
-            typeValue = [[uyouItem valueForKey:@"type"] stringValue];
-        } @catch (NSException *e) {}
-        BOOL audioOnly = [[targetPath.pathExtension lowercaseString] isEqualToString:@"m4a"];
-        UYTLog(@"[UYTPipeline] uYouItem for %@: filePath=%@ path=%@ id=%@ type=%@ audioOnly=%d",
-              vid, targetPath, dbPathValue, rowID, typeValue, audioOnly);
-        // Everything uYouItem computes about where its files live, so a
-        // playback failure for one format (mp4 vs webm) can be traced to the
-        // exact path uYou expects vs. where we put the file.
-        for (NSString *key in @[@"isMP4", @"videoFormat", @"audioFormat", @"quality", @"cachedVideoPath",
-                                @"cachedAudioPath", @"tmpVideoPath", @"tmpAudioPath", @"tmpMP4Path",
-                                @"tmpMKVPath", @"thumbnailPath", @"videoURL", @"audioURL"]) {
-            id v = nil;
-            @try { v = [uyouItem valueForKey:key]; } @catch (NSException *e) { v = @"<no such key>"; }
-            UYTLog(@"[UYTPipeline]   uYouItem.%@ = %@", key, v);
-        }
-
-        // Reuse uYou's OWN progress plumbing instead of building custom UI.
-        // An earlier attempt here set a `downloadProgress` NSProgress
-        // property that doesn't actually exist on this class - it silently
-        // no-op'd through the @try/@catch around setValue:forKey:, which is
-        // why the UI never moved. Confirmed via otool -ov class-dump of the
-        // real uYou.dylib in this build what DownloadItem actually has:
-        //   float     progress          (0.0-1.0)
-        //   NSString *totalSize         (pre-formatted, e.g. "45.2 MB")
-        //   NSString *downloadedSize    (pre-formatted)
-        //   NSString *speed             (pre-formatted, e.g. "1.2 MB/s")
-        //   int       remainingTime     (seconds)
-        // DownloadingCell/DownloadingInfoButton read these directly and
-        // refresh off a "downloadProgressChangedNotification" post - same
-        // notification name confirmed via strings, reused as-is.
-        NSDate *sabrStartDate = [NSDate date];
-        NSByteCountFormatter *sabrByteFmt = [NSByteCountFormatter new];
-        sabrByteFmt.countStyle = NSByteCountFormatterCountStyleFile;
-
-        UYTSABRFallbackDownloadForVideoID(vid, audioOnly, ^(double frac, unsigned long long bytesDownloaded) {
-            DownloadItem *progressSelf = weakSelf;
-            if (!progressSelf) return;
-            NSTimeInterval elapsed = -[sabrStartDate timeIntervalSinceNow];
-            // SABR gives no upfront Content-Length - estimate a moving total
-            // from bytes-so-far/fraction-so-far, same technique most download
-            // UIs use when the real total isn't known ahead of time.
-            NSString *downloadedStr = [sabrByteFmt stringFromByteCount:(long long)bytesDownloaded];
-            NSString *totalStr = (frac > 0.02) ? [sabrByteFmt stringFromByteCount:(long long)(bytesDownloaded / frac)] : nil;
-            double bytesPerSec = (elapsed > 0.5) ? (double)bytesDownloaded / elapsed : 0;
-            NSString *speedStr = (bytesPerSec > 0) ? [NSString stringWithFormat:@"%@/s", [sabrByteFmt stringFromByteCount:(long long)bytesPerSec]] : nil;
-            int remaining = (frac > 0.02 && elapsed > 0.5) ? (int)(elapsed / frac * (1.0 - frac)) : 0;
-            @try {
-                [progressSelf setValue:@(frac) forKey:@"progress"];
-                if (downloadedStr) [progressSelf setValue:downloadedStr forKey:@"downloadedSize"];
-                if (totalStr) [progressSelf setValue:totalStr forKey:@"totalSize"];
-                if (speedStr) [progressSelf setValue:speedStr forKey:@"speed"];
-                [progressSelf setValue:@(remaining) forKey:@"remainingTime"];
-            } @catch (NSException *e) {}
-            [[NSNotificationCenter defaultCenter] postNotificationName:@"downloadProgressChangedNotification" object:progressSelf];
-        }, ^(BOOL success, NSString *sabrErr) {
-            UYTLog(@"[UYTPipeline] SABR fallback for %@: %@", vid, success ? @"succeeded" : sabrErr);
-            if (!success) return;
-            DownloadItem *strongSelf = weakSelf;
-            if (!strongSelf) {
-                UYTLog(@"[UYTPipeline] DownloadItem for %@ deallocated before SABR finished", vid);
-                return;
-            }
-            NSFileManager *fm = [NSFileManager defaultManager];
-            NSString *sabrOut = UYTSABROutputPathForVideoID(vid, audioOnly);
-            NSString *sabrPath = targetPath.length ? targetPath : sabrOut;
-            // Several DownloadItems (uYou's audio + video items) share one
-            // uYouItem and each get this callback - only the first finds the
-            // SABR output still there to move; the rest see it already placed.
-            if (![sabrPath isEqualToString:sabrOut] && [fm fileExistsAtPath:sabrOut]) {
-                [fm createDirectoryAtPath:[sabrPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
-                [fm removeItemAtPath:sabrPath error:nil];
-                NSError *mvErr = nil;
-                if (![fm moveItemAtPath:sabrOut toPath:sabrPath error:&mvErr]) {
-                    UYTLog(@"[UYTPipeline] could not move SABR file into uYou's filePath %@: %@", sabrPath, mvErr);
-                    sabrPath = sabrOut;
-                }
-            }
-            UYTLog(@"[UYTPipeline] final file for %@ at %@ exists=%d", vid, sabrPath, [fm fileExistsAtPath:sabrPath]);
-
-            NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:sabrPath error:nil];
-            unsigned long long fileSize = [attrs[NSFileSize] unsignedLongLongValue];
-            NSTimeInterval duration = 0;
-            @try {
-                AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:sabrPath] options:nil];
-                duration = CMTimeGetSeconds(asset.duration);
-                if (isnan(duration) || isinf(duration)) duration = 0;
-            } @catch (NSException *e) {}
-
-            // uYou's own "Downloaded" tab reads from uyoudb.sqlite, not the
-            // filesystem - without this row the file exists but the app has
-            // no idea it's there. Schema/INSERT confirmed via strings on the
-            // real uYou.dylib binary (see UYTDownloadsDB.h).
-            UYTDownloadsDBInsertCompleted(rowID, vid, title, channel, channelURL, qualityLabel, typeAndQuality,
-                                           fileSize, duration, typeValue,
-                                           dbPathValue.length ? dbPathValue : sabrPath.lastPathComponent);
-
-            UYTSaveThumbnail(uyouItem, vid);
-
-            dispatch_async(dispatch_get_main_queue(), ^{
-                strongSelf.filePath = sabrPath;
-                @try {
-                    [strongSelf setValue:@1.0f forKey:@"progress"];
-                    [strongSelf setValue:[sabrByteFmt stringFromByteCount:(long long)fileSize] forKey:@"totalSize"];
-                    [strongSelf setValue:[sabrByteFmt stringFromByteCount:(long long)fileSize] forKey:@"downloadedSize"];
-                    [strongSelf setValue:@0 forKey:@"remainingTime"];
-                } @catch (NSException *e) {}
-                [[NSNotificationCenter defaultCenter] postNotificationName:@"downloadProgressChangedNotification" object:strongSelf];
-                [[NSNotificationCenter defaultCenter] postNotificationName:@"downloadDidCompleteNotification" object:strongSelf];
-                [[NSNotificationCenter defaultCenter] postNotificationName:@"conversionDidCompleteNotification" object:strongSelf];
-                UYTRemoveFromDownloading(uyouItem, vid);
-            });
-        });
-        return; // do NOT call %orig - that's what produces the instant -1002
+    // 2. SABR. Never fall through to uYou's own URL: on modern YouTube it is
+    // unusable and fails instantly with -1002 (confirmed on-device).
+    if (UYTSABRHasValidCaptureForVideoID(vid)) {
+        UYTSABRAttachLeg(self);
+        return;
     }
-
-    UYTLog(@"[UYTPipeline] no working URL and no SABR capture for %@ - falling through to uYou's native flow (will likely fail)", vid);
-    %orig;
+    UYTFailLeg(self, UYTSABRHasAnyCapture()
+        ? @"Play this video for a few seconds first, then download it again."
+        : @"Play the video for a few seconds before downloading.");
 }
 
-// uYou's caller invokes createDownloadTask right after setRemoteURL:,
-// independently of whatever setRemoteURL: itself decided to do. When we
-// drove a video via SABR above, self.remoteURL was never set (we skipped
-// %orig entirely), so %orig here would build an NSURLRequest from a nil
-// URL and fail near-instantly with NSURLErrorUnsupportedURL (-1002) - a
-// SEPARATE failure from anything setRemoteURL: does, running in parallel
-// with our still-in-progress SABR download (confirmed on-device: the
-// progress bar we drive via UYTSABRFallbackDownloadForVideoID's progress
-// callback DOES tick upward briefly, then the row shows -1002 anyway and
-// nothing ever completes - exactly what a competing, instantly-failing
-// native download task racing our real one would look like).
+// uYou calls this right after setRemoteURL:. With no remoteURL (SABR-driven
+// or failed above) uYou's task would fail instantly with -1002 and overwrite
+// our status, so skip it.
 - (void)createDownloadTask {
-    NSString *vid = self.videoID ?: @"";
-    id currentRemoteURL = nil;
-    @try { currentRemoteURL = [self valueForKey:@"remoteURL"]; } @catch (NSException *e) {}
-    if (!currentRemoteURL && UYTSABRHasValidCapture()) {
-        UYTLog(@"[UYTPipeline] skipping uYou's own createDownloadTask for %@ - remoteURL is nil (SABR is already driving this download)", vid);
+    id remote = UYTGet(self, @"remoteURL");
+    if (!remote || objc_getAssociatedObject(self, &kUYTSABRDrivenKey)) {
+        UYTLog(@"[UYTPipeline] skipping uYou's createDownloadTask for %@ (no URL / SABR-driven)", UYTGet(self, @"downloadIdentifier"));
         return;
     }
     %orig;
 }
+
+// Same for uYou's resume-on-foreground path.
+- (void)resumeDownloadTask {
+    id remote = UYTGet(self, @"remoteURL");
+    if (!remote || objc_getAssociatedObject(self, &kUYTSABRDrivenKey)) return;
+    %orig;
+}
 %end
 
-// The percentage label follows the `progress` we set on DownloadItem, but
-// the UIProgressView next to it stays put for SABR downloads (confirmed
-// on-device) - uYou evidently drives the bar from its own NSURLSession task,
-// which SABR downloads don't have. After uYou refreshes an info button,
-// push the item's progress into that button's bar ourselves.
+// uYou drives the Downloading row's bar from its own NSURLSession task, which
+// SABR downloads don't have; push the item's progress into the bar ourselves.
 %hook DownloadingCell
 - (void)updateProgressForInfoButton:(id)button downloadItem:(id)downloadItem {
     %orig;
@@ -521,9 +634,22 @@ static NSString *UYTGetResolvedURL(NSString *vid) {
 }
 %end
 
-// Belt-and-braces for the same crash: a nil image here throws
-// NSInvalidArgumentException and takes the whole app down. Substitute a
-// blank image so a missing thumbnail can only ever cost the artwork.
+// uYou's video player returns silently when the file is missing - the
+// "tapping the icon does nothing" report. Log what it was asked to open and
+// say so on screen instead of doing nothing.
+%hook PlayerManager
+- (void)playVideoAtPath:(NSString *)path forVC:(id)vc {
+    BOOL exists = path.length && [[NSFileManager defaultManager] fileExistsAtPath:path];
+    UYTLog(@"[UYTPipeline] playVideoAtPath %@ exists=%d playable=%d", path, exists, exists && UYTAssetIsPlayable(path, YES));
+    if (!exists) {
+        @try { [[%c(DownloadsManager) sharedInstance] showHUDMessageWithText:@"File not found - download it again"]; } @catch (NSException *e) {}
+    }
+    %orig;
+}
+%end
+
+// Belt-and-braces for the thumbnail crash: a nil image throws
+// NSInvalidArgumentException and takes the app down; use a blank image.
 %hook MPMediaItemArtwork
 - (id)initWithImage:(UIImage *)image {
     if (!image) {

@@ -3,12 +3,14 @@
 // See UYTSABR.h for the full rationale and provenance.
 //
 // This captures the app's own live signed `videoplayback` request and
-// replays modified copies of it to pull the video/audio tracks directly,
-// then hands the resulting files to UYTMergeAudioVideo (uYouPatches.xm) for
-// muxing instead of the reference implementation's FFmpegKitNext (not
-// vendored in this repo).
+// replays modified copies of it to pull the video/audio tracks directly.
+// The raw tracks are handed back to DownloadPipeline.xm, which remuxes them
+// with the MobileFFmpeg build already inside uYou.dylib and then lets uYou's
+// own merge/finalize code take over (see UYTSABRDownloadTracks below).
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <objc/message.h>
 #import <HBLog.h>
 #import "UYTSABR.h"
 #import "UYTLog.h"
@@ -352,29 +354,74 @@ static void SABRDecodeFormatInit(const uint8_t *payload, NSUInteger size, uint64
 
 #pragma mark - Capture layer: the app's live signed videoplayback request
 
-// Tracks videoIDs with a SABR download already in flight, and every extra
-// completion block asking for the same videoID while it runs. Needed because
-// DownloadItem -setRemoteURL: (DownloadPipeline.xm) can fire several times in
-// a row for one user tap - confirmed on-device: 8 near-simultaneous "driving
-// via SABR" log lines for a single download attempt, apparently from uYou's
-// own native flow retrying across several candidate formats before giving up
-// on each. Without this, each one started its own full, redundant SABR
-// download and they all queued up serially on SABRQueue (itself serial),
-// so the 8th one wouldn't finish until 7 earlier ones - each ~30-60s - had
-// already run, easily pushing total wait past 5 minutes for what should be
-// one download.
-static NSMutableDictionary<NSString *, NSMutableArray<void (^)(BOOL, NSString *)> *> *gInFlightCompletions;
+// One captured, signed SABR session. The body only describes the video that
+// was playing when it was captured, so every capture is tagged with that
+// video's ID and a download only ever uses a capture for its own video.
+// Before this, a single global capture was used for whatever was downloaded:
+// play video A, download video B, and B's row got A's content.
+@interface YMSABRCapture : NSObject
+@property (nonatomic, strong) NSURL *url;
+@property (nonatomic, strong) NSData *body;
+@property (nonatomic, strong) NSDictionary *headers;
+@property (nonatomic, assign) NSTimeInterval expire;
+@property (nonatomic, copy) NSString *videoID; // nil if unknown at capture time
+@end
+@implementation YMSABRCapture @end
 
-// Parallel to gInFlightCompletions: every progress block for every caller
-// waiting on a given videoID, so a dedup-attached caller's own DownloadItem
-// still gets live progress updates, not just the eventual completion.
-static NSMutableDictionary<NSString *, NSMutableArray<void (^)(double, unsigned long long)> *> *gInFlightProgress;
-
-static NSURL *gCapURL;
-static NSData *gCapPlainBody;
-static NSDictionary *gCapHeaders;
-static NSTimeInterval gCapExpire;
+static NSMutableDictionary<NSString *, YMSABRCapture *> *gCaptures; // by videoID, SABRQueue only
+static YMSABRCapture *gLatestCapture;                                // SABRQueue only
 static BOOL gSABRCancel;
+
+// ID of the video the main player is showing, read when a request is
+// captured. Primary source: the live YTPlayerViewController (weakly held,
+// registered in viewDidLoad); fallback: the last ID seen by the activation
+// callback. Inline/muted feed players are skipped.
+static NSString *gActiveVideoID;
+static NSHashTable<UIViewController *> *gPlayerVCs; // weak; guarded by @synchronized
+static NSString *SABRActiveVideoID(void) {
+    NSArray<UIViewController *> *vcs = nil;
+    @synchronized ([YMSABRCapture class]) { vcs = gPlayerVCs.allObjects; }
+    NSString *fallback = nil;
+    for (UIViewController *pvc in vcs) {
+        @try {
+            if (![pvc respondsToSelector:@selector(currentVideoID)]) continue;
+            if ([pvc respondsToSelector:@selector(isInlinePlaybackActive)] &&
+                ((BOOL (*)(id, SEL))objc_msgSend)(pvc, @selector(isInlinePlaybackActive))) continue;
+            NSString *vid = ((id (*)(id, SEL))objc_msgSend)(pvc, @selector(currentVideoID));
+            if (![vid isKindOfClass:[NSString class]] || !vid.length) continue;
+            if (pvc.viewIfLoaded.window) return vid; // the one on screen
+            if (!fallback) fallback = vid;
+        } @catch (id e) {}
+    }
+    if (fallback) return fallback;
+    @synchronized ([YMSABRCapture class]) { return gActiveVideoID; }
+}
+static void SABRSetActiveVideoID(NSString *vid) {
+    @synchronized ([YMSABRCapture class]) { gActiveVideoID = [vid copy]; }
+}
+
+static BOOL SABRCaptureUsable(YMSABRCapture *c) {
+    if (!c.url || !c.body.length || c.expire <= 0) return NO;
+    return c.expire > [NSDate date].timeIntervalSince1970 + 60;
+}
+
+// SABRQueue only. Exact-ID capture first; an untagged latest capture is only
+// accepted when no tagged capture exists at all (ID tracking unavailable).
+static YMSABRCapture *SABRCaptureForVideoID(NSString *videoID, NSString **why) {
+    YMSABRCapture *exact = videoID.length ? gCaptures[videoID] : nil;
+    if (exact) {
+        if (SABRCaptureUsable(exact)) return exact;
+        if (why) *why = @"the captured session for this video expired - play it again for a few seconds";
+        return nil;
+    }
+    if (gLatestCapture && !gLatestCapture.videoID.length && gCaptures.count == 0 && SABRCaptureUsable(gLatestCapture)) {
+        UYTLog(@"[UYTPipeline] WARNING: capture has no videoID (player hook not firing); using latest capture for %@", videoID);
+        return gLatestCapture;
+    }
+    if (why) *why = [NSString stringWithFormat:@"no captured session for this video (last played: %@) - play it for a few seconds first",
+                     gLatestCapture.videoID ?: @"none"];
+    return nil;
+}
 
 static NSTimeInterval SABRExpireFromURL(NSURL *url) {
     for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems)
@@ -394,13 +441,45 @@ static NSTimeInterval SABRExpireFromURL(NSURL *url) {
             NSURL *url = r.URL;
             NSData *plainCopy = [plain copy];
             NSMutableDictionary *hdrs = [r.allHTTPHeaderFields mutableCopy] ?: [NSMutableDictionary dictionary];
+            NSString *vid = SABRActiveVideoID();
             dispatch_async(SABRQueue(), ^{
-                gCapURL = url; gCapPlainBody = plainCopy; gCapHeaders = hdrs; gCapExpire = SABRExpireFromURL(url);
-                HBLogInfo(@"[UYTSABR] captured live videoplayback request (expires in %.0fs)", gCapExpire - [NSDate date].timeIntervalSince1970);
+                YMSABRCapture *c = [YMSABRCapture new];
+                c.url = url; c.body = plainCopy; c.headers = hdrs; c.expire = SABRExpireFromURL(url); c.videoID = vid;
+                gLatestCapture = c;
+                if (vid.length) {
+                    if (!gCaptures) gCaptures = [NSMutableDictionary dictionary];
+                    BOOL isNew = (gCaptures[vid] == nil);
+                    gCaptures[vid] = c;
+                    if (gCaptures.count > 12) { // keep the store small: drop expired, then arbitrary extras
+                        for (NSString *k in gCaptures.allKeys) if (!SABRCaptureUsable(gCaptures[k])) [gCaptures removeObjectForKey:k];
+                        while (gCaptures.count > 12) [gCaptures removeObjectForKey:gCaptures.allKeys.firstObject];
+                    }
+                    if (isNew) UYTLog(@"[UYTPipeline] captured SABR session for %@ (expires in %.0fs)", vid, c.expire - [NSDate date].timeIntervalSince1970);
+                }
             });
         }
     } @catch (id ex) {}
     return r;
+}
+%end
+
+// Which video the main player is on. YouTube's own playback-activation
+// callback; currentVideoID is the canonical 11-char ID.
+%hook YTPlayerViewController
+- (void)viewDidLoad {
+    %orig;
+    @synchronized ([YMSABRCapture class]) {
+        if (!gPlayerVCs) gPlayerVCs = [NSHashTable weakObjectsHashTable];
+        [gPlayerVCs addObject:(UIViewController *)self];
+    }
+}
+
+- (void)playbackController:(id)controller didActivateVideo:(id)video withPlaybackData:(id)data {
+    %orig;
+    @try {
+        NSString *vid = [self respondsToSelector:@selector(currentVideoID)] ? [self performSelector:@selector(currentVideoID)] : nil;
+        if ([vid isKindOfClass:[NSString class]] && vid.length) SABRSetActiveVideoID(vid);
+    } @catch (id ex) {}
 }
 %end
 
@@ -434,11 +513,11 @@ static NSData *SABRBuildRequestBody(NSData *orig, YMSABRFormat *videoFmt, YMSABR
 
 #pragma mark - Download engine helpers
 
-static void SABRPostOnce(NSURL *url, NSData *body, void (^completion)(NSData *data, NSHTTPURLResponse *http, NSError *err)) {
+static void SABRPostOnce(NSURL *url, NSData *body, NSDictionary *headers, void (^completion)(NSData *data, NSHTTPURLResponse *http, NSError *err)) {
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"POST";
     req.HTTPBody = body;
-    [gCapHeaders enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
+    [headers enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
         if ([k caseInsensitiveCompare:@"Content-Encoding"] == NSOrderedSame) return;
         if ([k caseInsensitiveCompare:@"Content-Length"] == NSOrderedSame) return;
         [req setValue:v forHTTPHeaderField:k];
@@ -527,17 +606,21 @@ static YMSABRTrack *SABRMakeTrack(YMSABRFormat *fmt, NSString *ext) {
 // media routed to a file per track by itag) until every track reaches its
 // last segment, then calls completion(videoURL, audioURL, err) on main
 // queue. Pass videoItag == 0 for audio-only (videoURL is then nil).
-static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
+static void SABRRunDownload(YMSABRCapture *cap, uint64_t videoItag, uint64_t audioItag,
                             void (^progress)(double fractionComplete, unsigned long long bytesDownloaded),
                             void (^completion)(NSURL *videoURL, NSURL *audioURL, NSString *err)) {
     dispatch_async(SABRQueue(), ^{
-        if (!gCapURL || !gCapPlainBody.length) {
+        // Everything below uses this snapshot only, so playing another video
+        // mid-download (a new capture) can't switch the session under us.
+        NSData *capBody = cap.body;
+        NSDictionary *capHeaders = cap.headers;
+        if (!cap.url || !capBody.length) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil, @"No request captured yet - play the video for a few seconds first."); });
             return;
         }
         BOOL wantVideo = videoItag != 0;
-        YMSABRFormat *videoFmt = wantVideo ? SABRResolveFormat(gCapPlainBody, videoItag) : nil;
-        YMSABRFormat *audioFmt = SABRResolveFormat(gCapPlainBody, audioItag);
+        YMSABRFormat *videoFmt = wantVideo ? SABRResolveFormat(capBody, videoItag) : nil;
+        YMSABRFormat *audioFmt = SABRResolveFormat(capBody, audioItag);
         if ((wantVideo && !videoFmt.found) || !audioFmt.found) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil, [NSString stringWithFormat:@"format not available (video %llu:%@, audio %llu:%@)", videoItag, wantVideo ? (videoFmt.found ? @"ok" : @"missing") : @"n/a", audioItag, audioFmt.found ? @"ok" : @"missing"]); });
             return;
@@ -554,7 +637,7 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
         __block int requestCount = 0;
         __block int emptyRounds = 0;
         __block BOOL finished = NO;
-        __block NSURL *currentURL = gCapURL;
+        __block NSURL *currentURL = cap.url;
         NSMutableArray *box = [NSMutableArray arrayWithObject:[NSNull null]];
         void (^callRound)(void) = ^{ id r = box.firstObject; if (r && r != [NSNull null]) ((void (^)(void))r)(); };
         void (^finish)(NSString *) = ^(NSString *err) {
@@ -583,10 +666,10 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
                 if (t.lastSequence > 0) [selected addObject:SABREncodeFormatId(t.format)];
             }
             uint64_t driveTime = mainTrack.downloadedMs;
-            NSData *body = SABRBuildRequestBody(gCapPlainBody, videoFmt, audioFmt, driveTime, buffered, selected);
+            NSData *body = SABRBuildRequestBody(capBody, videoFmt, audioFmt, driveTime, buffered, selected);
             if (!body) { finish(@"failed to build request body"); return; }
 
-            SABRPostOnce(currentURL, body, ^(NSData *data, NSHTTPURLResponse *http, NSError *err) {
+            SABRPostOnce(currentURL, body, capHeaders, ^(NSData *data, NSHTTPURLResponse *http, NSError *err) {
                 dispatch_async(SABRQueue(), ^{
                     if (err || !http) { finish([NSString stringWithFormat:@"network error: %@", err.localizedDescription ?: @"no response"]); return; }
                     if (http.statusCode != 200 || !data.length) { finish([NSString stringWithFormat:@"HTTP %ld (%lu bytes)", (long)http.statusCode, (unsigned long)data.length]); return; }
@@ -639,162 +722,86 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
 
 #pragma mark - Public API
 
-BOOL UYTSABRHasValidCapture(void) {
+BOOL UYTSABRHasValidCaptureForVideoID(NSString *videoID) {
     __block BOOL valid = NO;
-    dispatch_sync(SABRQueue(), ^{
-        valid = (gCapURL != nil && gCapPlainBody.length > 0 && gCapExpire > 0);
-        if (valid) {
-            NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-            valid = (gCapExpire > now + 60);
-        }
-    });
+    dispatch_sync(SABRQueue(), ^{ valid = SABRCaptureForVideoID(videoID, NULL) != nil; });
     return valid;
 }
 
-// Picks the best available mp4+m4a itags from the captured format list,
-// downloads both via SABR, then muxes with UYTMergeAudioVideo (AVFoundation,
-// uYouPatches.xm) into the exact path UYTArmStallWatchdog already polls for
-// (Documents/Downloaded/<videoID>.mp4) - so uYou's existing stalled-download
-// recovery picks the result up without any new completion-signaling code.
-// Audio-only and A/V downloads of the same video get distinct files (and
-// distinct in-flight dedup keys) so one can't overwrite or hijack the other.
-NSString *UYTSABROutputPathForVideoID(NSString *videoID, BOOL audioOnly) {
-    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    NSString *name = audioOnly ? [NSString stringWithFormat:@"%@_sabr_audio.m4a", videoID]
-                               : [NSString stringWithFormat:@"%@_sabr.mp4", videoID];
-    return [[docs stringByAppendingPathComponent:@"Downloaded"] stringByAppendingPathComponent:name];
+BOOL UYTSABRHasAnyCapture(void) {
+    __block BOOL any = NO;
+    dispatch_sync(SABRQueue(), ^{ any = gLatestCapture != nil; });
+    return any;
 }
 
-void UYTSABRFallbackDownloadForVideoID(NSString *videoID,
-                                       BOOL audioOnly,
-                                       void (^progress)(double fractionComplete, unsigned long long bytesDownloaded),
-                                       void (^completion)(BOOL success, NSString * _Nullable error)) {
-    NSString *inflightKey = UYTSABROutputPathForVideoID(videoID, audioOnly);
+// In-flight jobs by "<videoID>|a" / "<videoID>|av"; each holds every waiter.
+static NSMutableDictionary<NSString *, NSMutableArray *> *gTrackWaiters;
+static NSMutableDictionary<NSString *, NSMutableArray *> *gTrackProgress;
+
+void UYTSABRDownloadTracks(NSString *videoID, BOOL audioOnly,
+                           void (^progress)(double fractionComplete, unsigned long long bytesDownloaded),
+                           void (^completion)(NSString *videoPath, NSString *audioPath, NSString *error)) {
+    NSString *key = [NSString stringWithFormat:@"%@|%@", videoID, audioOnly ? @"a" : @"av"];
     dispatch_async(SABRQueue(), ^{
-        if (!gInFlightCompletions) gInFlightCompletions = [NSMutableDictionary dictionary];
-        if (!gInFlightProgress) gInFlightProgress = [NSMutableDictionary dictionary];
+        if (!gTrackWaiters) { gTrackWaiters = [NSMutableDictionary dictionary]; gTrackProgress = [NSMutableDictionary dictionary]; }
         if (progress) {
-            NSMutableArray<void (^)(double, unsigned long long)> *progressWaiters = gInFlightProgress[inflightKey];
-            if (!progressWaiters) gInFlightProgress[inflightKey] = progressWaiters = [NSMutableArray array];
-            [progressWaiters addObject:[progress copy]];
+            if (!gTrackProgress[key]) gTrackProgress[key] = [NSMutableArray array];
+            [gTrackProgress[key] addObject:[progress copy]];
         }
-        NSMutableArray<void (^)(BOOL, NSString *)> *pending = gInFlightCompletions[inflightKey];
-        if (pending) {
-            // A SABR download for this exact videoID is already running -
-            // attach this caller instead of starting a fully independent,
-            // redundant download that would just queue up behind it on this
-            // same serial queue (see gInFlightCompletions declaration above).
-            [pending addObject:[completion copy]];
-            UYTLog(@"[UYTPipeline] SABR download for %@ already in flight (%lu waiter(s) now) - not starting a duplicate",
-                  videoID, (unsigned long)pending.count);
+        if (gTrackWaiters[key]) {
+            [gTrackWaiters[key] addObject:[completion copy]];
+            UYTLog(@"[UYTPipeline] SABR tracks for %@ already downloading (%lu waiter(s))", key, (unsigned long)[gTrackWaiters[key] count]);
             return;
         }
-        gInFlightCompletions[inflightKey] = [NSMutableArray arrayWithObject:[completion copy]];
-        // Fans out to every waiter collected for this videoID (just this one
-        // caller, usually - unless more attached while the download was
-        // already running) instead of only the original caller. Used in
-        // place of `completion` for the rest of this function - several
-        // nested blocks further down (SABRRunDownload's completion,
-        // UYTMergeAudioVideo's completion) need to see this fanned-out
-        // version, not the original single-caller one.
-        void (^fanOut)(BOOL, NSString *) = ^(BOOL success, NSString *err) {
+        gTrackWaiters[key] = [NSMutableArray arrayWithObject:[completion copy]];
+
+        void (^fanOut)(NSString *, NSString *, NSString *) = ^(NSString *v, NSString *a, NSString *err) {
             dispatch_async(SABRQueue(), ^{
-                NSArray<void (^)(BOOL, NSString *)> *waiters = gInFlightCompletions[inflightKey] ?: @[];
-                [gInFlightCompletions removeObjectForKey:inflightKey];
-                [gInFlightProgress removeObjectForKey:inflightKey];
+                NSArray *waiters = gTrackWaiters[key] ?: @[];
+                [gTrackWaiters removeObjectForKey:key];
+                [gTrackProgress removeObjectForKey:key];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    for (void (^cb)(BOOL, NSString *) in waiters) cb(success, err);
+                    for (void (^cb)(NSString *, NSString *, NSString *) in waiters) cb(v, a, err);
                 });
             });
         };
         void (^progressFanOut)(double, unsigned long long) = ^(double frac, unsigned long long bytes) {
             dispatch_async(SABRQueue(), ^{
-                NSArray<void (^)(double, unsigned long long)> *waiters = gInFlightProgress[inflightKey] ?: @[];
+                NSArray *waiters = [gTrackProgress[key] copy] ?: @[];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     for (void (^cb)(double, unsigned long long) in waiters) cb(frac, bytes);
                 });
             });
         };
 
-        if (!gCapURL || !gCapPlainBody.length) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                fanOut(NO, @"No SABR capture yet - play the video for a few seconds first.");
-            });
-            return;
-        }
+        NSString *why = nil;
+        YMSABRCapture *cap = SABRCaptureForVideoID(videoID, &why);
+        if (!cap) { fanOut(nil, nil, why); return; }
+
+        // H.264 (avc1) video + AAC audio only: both play natively, so uYou's
+        // AVFoundation merge path works and no re-encode is ever needed.
         int videoItag = 0, audioItag = 0;
         int videoCandidates[] = {137, 136, 135, 134, 133, 160, 0};
         int audioCandidates[] = {140, 139, 141, 0};
-        for (int i = 0; videoCandidates[i] != 0; i++) {
-            YMSABRFormat *fmt = SABRResolveFormat(gCapPlainBody, (uint64_t)videoCandidates[i]);
-            if (fmt.found) { videoItag = videoCandidates[i]; break; }
+        if (!audioOnly) {
+            for (int i = 0; videoCandidates[i] != 0; i++)
+                if (SABRResolveFormat(cap.body, (uint64_t)videoCandidates[i]).found) { videoItag = videoCandidates[i]; break; }
         }
-        for (int i = 0; audioCandidates[i] != 0; i++) {
-            YMSABRFormat *fmt = SABRResolveFormat(gCapPlainBody, (uint64_t)audioCandidates[i]);
-            if (fmt.found) { audioItag = audioCandidates[i]; break; }
-        }
-        if (audioOnly) videoItag = 0;
-        if (videoItag == 0 && audioItag == 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                fanOut(NO, @"No compatible mp4/m4a itags in SABR capture.");
-            });
+        for (int i = 0; audioCandidates[i] != 0; i++)
+            if (SABRResolveFormat(cap.body, (uint64_t)audioCandidates[i]).found) { audioItag = audioCandidates[i]; break; }
+        if (audioItag == 0 || (!audioOnly && videoItag == 0)) {
+            fanOut(nil, nil, [NSString stringWithFormat:@"no H.264/AAC formats in this video's SABR session (video itag %d, audio itag %d)", videoItag, audioItag]);
             return;
         }
+        UYTLog(@"[UYTPipeline] SABR start %@ video itag=%d audio itag=%d", key, videoItag, audioItag);
 
-        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-        NSString *outDir = [docs stringByAppendingPathComponent:@"Downloaded"];
-        NSError *dirErr = nil;
-        BOOL dirOK = [[NSFileManager defaultManager] createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:&dirErr];
-        // NSLog, not HBLog: HBLog-tagged lines haven't been showing up in
-        // Console.app filtering for this device - verify with the logging
-        // path we know is actually visible, since "fanOut(YES,...)"
-        // alone hasn't been enough to confirm a real file landed on disk.
-        UYTLog(@"[UYTPipeline] Downloaded dir ready=%@ (existed-or-created=%d) at %@", dirErr ? dirErr : @"ok", dirOK, outDir);
-        NSString *outPath = UYTSABROutputPathForVideoID(videoID, audioOnly);
-
-        SABRRunDownload(videoItag, audioItag, progressFanOut, ^(NSURL *videoURL, NSURL *audioURL, NSString *err) {
-            if (err || !audioURL || (videoItag != 0 && !videoURL)) {
-                HBLogWarn(@"[UYTSABR] download failed for %@: %@", videoID, err);
-                fanOut(NO, err ?: @"SABR download failed");
-                return;
-            }
-            if (videoURL) {
-                // Own AVFoundation merge (uYouPatches.xm) - same one used to fix
-                // the mp4+webm merge hang; no FFmpegKitNext dependency needed.
-                UYTMergeAudioVideo(videoURL.path, audioURL.path, outPath, 60.0, ^(BOOL success) {
-                    [[NSFileManager defaultManager] removeItemAtURL:videoURL error:nil];
-                    [[NSFileManager defaultManager] removeItemAtURL:audioURL error:nil];
-                    if (!success) {
-                        HBLogWarn(@"[UYTSABR] mux failed for %@", videoID);
-                        UYTLog(@"[UYTPipeline] mux reported failure for %@, outPath=%@", videoID, outPath);
-                        fanOut(NO, @"mux failed");
-                        return;
-                    }
-                    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outPath error:nil];
-                    UYTLog(@"[UYTPipeline] mux reported success for %@ - file exists=%d size=%@ at %@",
-                          videoID, [[NSFileManager defaultManager] fileExistsAtPath:outPath], attrs[NSFileSize], outPath);
-                    HBLogInfo(@"[UYTSABR] download+mux complete for %@ -> %@", videoID, outPath);
-                    fanOut(YES, nil);
-                });
-            } else {
-                // Audio-only: no muxing needed, just place the file where the
-                // rest of the pipeline (uYouConvertWebmAudioToM4a's callers,
-                // the stall watchdog) expects the finished download.
-                NSError *moveErr = nil;
-                [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
-                BOOL moved = [[NSFileManager defaultManager] moveItemAtPath:audioURL.path toPath:outPath error:&moveErr];
-                if (!moved) {
-                    HBLogWarn(@"[UYTSABR] failed to place audio-only file for %@: %@", videoID, moveErr);
-                    UYTLog(@"[UYTPipeline] failed to move audio-only file for %@: %@ (from %@ to %@)", videoID, moveErr, audioURL.path, outPath);
-                    fanOut(NO, @"failed to place downloaded file");
-                    return;
-                }
-                NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outPath error:nil];
-                UYTLog(@"[UYTPipeline] audio-only move succeeded for %@ - file exists=%d size=%@ at %@",
-                      videoID, [[NSFileManager defaultManager] fileExistsAtPath:outPath], attrs[NSFileSize], outPath);
-                HBLogInfo(@"[UYTSABR] audio-only download complete for %@ -> %@", videoID, outPath);
-                fanOut(YES, nil);
-            }
+        SABRRunDownload(cap, (uint64_t)videoItag, (uint64_t)audioItag, progressFanOut, ^(NSURL *videoURL, NSURL *audioURL, NSString *err) {
+            if (err || !audioURL || (videoItag && !videoURL)) { fanOut(nil, nil, err ?: @"SABR download failed"); return; }
+            NSFileManager *fm = [NSFileManager defaultManager];
+            UYTLog(@"[UYTPipeline] SABR done %@ video=%@ (%@ bytes) audio=%@ (%@ bytes)", key,
+                   videoURL.path.lastPathComponent, [fm attributesOfItemAtPath:videoURL.path error:nil][NSFileSize],
+                   audioURL.path.lastPathComponent, [fm attributesOfItemAtPath:audioURL.path error:nil][NSFileSize]);
+            fanOut(videoURL.path, audioURL.path, nil);
         });
     });
 }

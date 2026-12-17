@@ -6,10 +6,17 @@
 NSString *uYouAccessGroupID();
 BOOL uYouIsSideStore();
 
-// Own A/V merge (AVFoundation, no dependency on uYou's closed merge code).
-// Defined in uYouPatches.xm; also used by UYTSABR.xm to mux SABR-downloaded
-// video+audio tracks.
-void UYTMergeAudioVideo(NSString *videoPath, NSString *audioPath, NSString *outputPath, NSTimeInterval timeout, void (^completion)(BOOL success));
+// Download finalization (DownloadPipeline.xm). UYTMonitorFinalize watches a
+// uYouItem after uYou's merge/metadata step started and logs the outcome;
+// UYTManualFinalizeItem finishes it ourselves (file + DB row + cleanup).
+#ifdef __cplusplus
+extern "C" {
+#endif
+void UYTMonitorFinalize(id uyouItem);
+void UYTManualFinalizeItem(id uyouItem, NSString *why);
+#ifdef __cplusplus
+}
+#endif
 
 // From uYou 3.0.4 source (a0zhar/uYou-3.0.4-src)
 @interface PlayerManager : NSObject

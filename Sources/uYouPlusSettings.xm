@@ -4,6 +4,7 @@
 #import "ColourOptionsController2.h"
 #import "SettingsKeys.h"
 #import "AppIconOptionsController.h"
+#import "UYTLog.h"
 
 #define VERSION_STRING [[NSString stringWithFormat:@"%@", @(OS_STRINGIFY(TWEAK_VERSION))] stringByReplacingOccurrencesOfString:@"\"" withString:@""]
 #define SHOW_RELAUNCH_YT_SNACKBAR [[%c(GOOHUDManagerInternal) sharedInstance] showMessageMainThread:[%c(YTHUDMessage) messageWithText:LOC(@"RESTART_YOUTUBE")]]
@@ -176,6 +177,28 @@ extern NSBundle *uYouPlusBundle();
         }
     ];
     [sectionItems addObject:bug];
+
+    // Download pipeline log (UYTLog.m) - share it with a bug report instead
+    // of needing Console.app on a Mac.
+    YTSettingsSectionItem *downloadLogs = [%c(YTSettingsSectionItem)
+        itemWithTitle:@"Export download logs"
+        titleDescription:@"Share the uYou download log for a bug report"
+        accessibilityIdentifier:nil
+        detailTextBlock:nil
+        selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
+            NSString *path = UYTLogFilePath();
+            if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                [[%c(GOOHUDManagerInternal) sharedInstance] showMessageMainThread:[%c(YTHUDMessage) messageWithText:@"No download log yet"]];
+                return YES;
+            }
+            UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+            share.popoverPresentationController.sourceView = cell;
+            share.popoverPresentationController.sourceRect = cell.bounds;
+            [settingsViewController presentViewController:share animated:YES completion:nil];
+            return YES;
+        }
+    ];
+    [sectionItems addObject:downloadLogs];
 
     YTSettingsSectionItem *developers = [%c(YTSettingsSectionItem)
         itemWithTitle:LOC(@"SUPPORT_THE_DEVELOPERS")
